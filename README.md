@@ -117,6 +117,15 @@ node --run typecheck
 node --run test
 ```
 
+原生回合衔接回归通过显式指定的宿主发行模块运行完整重置事务、真实 AgentLoop 和 JSONL 持久化，以脚本模型分别验证用户与 A2A 来源消息续到 turn 2，再在独立后端实例冷读并恢复。A2A 用例仅模拟消息来源，不建立网络连接。它不使用运行中会话或凭证，不重复实现主干已存在的提交后释放逻辑。
+
+~~~sh
+node --run test:native -- --runtime-root /path/to/dsh/node_modules/@deepseek-ai --runtime-node /path/to/node-or-electron --task task-key
+node --run test:isolated -- --task task-key
+~~~
+
+Electron 的 Node 模式由测试入口设置。缺少指定宿主模块即失败，不将跳过记为通过；原生测试目录及普通测试临时目录均位于本仓库的 `tmp/<task-key>/native-reset/`。测试控制器仅转接宿主原生创建、fork 和恢复接口，不含浏览器、远端 A2A 或生产装机验收。
+
 隔离测试使用临时目录、模拟凭证存储和本地 HTTP 服务，不调用真实模型，不修改真实会话或凭证。包含强制终止子进程、隔离/恢复中途失败、失败代际保留、损坏账本保全及普通 `node_modules` 导入检查。
 
 集成检查前参考 `.env.example` 配置本机 `.env.local`。浏览器必须使用已经运行且已登录的 CDP，不另起浏览器、不自动登录或修改共享 cookies；只操作本轮新建的 target，先记录 ID，再导航，最后核对关闭。
