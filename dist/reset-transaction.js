@@ -3,6 +3,7 @@ import { runBackupPhase, isOversized, forkSnapshotLimitBytes } from './backup.js
 import { assertSessionId } from "./session-id.js";
 import { ResetJournal, recoveryStatus } from "./reset-journal.js";
 import { observedAgentPreset, optionalAgentPreset, resetAgentPreset } from "./agent-preset.js";
+import { withResetSchedules } from "./reset-schedules.js";
 const message = (error) => error instanceof Error ? error.message : String(error);
 export function sessionMetrics(events) {
     return { totalEvents: events.length, totalTurns: events.filter((event) => event.type === 'turn/start').length };
@@ -47,17 +48,15 @@ export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
     if (pending.operations.length || pending.issues.length)
         throw new Error('存在未完成或不可校验的事务，请先核对恢复记录');
     const operationId = randomUUID();
-    return lifecycle.run(sessionId, async (lease) => {
+    return lifecycle.run(sessionId, (lease) => withResetSchedules(ctx, ledger, operationId, sessionId, lease, async (schedules) => {
         const record = (step, state, extra = {}) => ledger.append({ operationId, sessionId, step, state, ...extra });
-        const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]));
-        if (activity.length)
-            throw new Error('会话仍有后台活动或调度，请先停止后再重置');
         const limitBytes = forkSnapshotLimitBytes(cfg);
         const before = await measure(ctx, sessionId, limitBytes);
         if (before.oversized ? before.totalEvents <= 1 : !before.totalTurns)
             throw new Error('该会话没有对话轮次，无需重置');
         const registry = ctx.get('agentPresets');
         const agentPreset = await resetAgentPreset(registry, requestedPreset, before.agentPreset ?? undefined);
+        await schedules.pause();
         record('PREFLIGHT', 'RUNNING', { before, agentPreset: agentPreset ?? null });
         try {
             await lease.release();
@@ -74,6 +73,7 @@ export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
             if (registry)
                 await resetAgentPreset(registry, agentPreset, undefined);
             journal = await ResetJournal.create(home, sessionId, operationId, backup.forkId);
+            schedules.safeToResume = false;
             await journal.quarantineOriginal();
             record('QUARANTINE', 'RUNNING', { quarantine: journal.quarantine, forkId: backup.forkId });
             journal.record('rebuilding');
@@ -122,6 +122,7 @@ export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
             let releaseWarning;
             try {
                 await lifecycle.releaseCurrent(sessionId);
+                schedules.safeToResume = true;
             }
             catch (error) {
                 releaseWarning = `新会话运行时未释放（${message(error)}）；请重新打开会话后再续写，否则轮号可能回退`;
@@ -134,6 +135,7 @@ export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
                 try {
                     await lifecycle.releaseCurrent(sessionId);
                     await journal.restoreOriginal();
+                    schedules.safeToResume = true;
                 }
                 catch (recoveryError) {
                     try {
@@ -151,7 +153,7 @@ export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
             history(ledger, { operationId, sessionId, step: 'ROLLBACK', state: journal ? 'ROLLED_BACK' : 'FAILED_UNCHANGED', error: message(error), forkId: backup?.forkId });
             throw new Error(journal ? `重建失败，已恢复原日志：${message(error)}` : `原日志未替换：${message(error)}`, { cause: error });
         }
-    });
+    }));
 }
 export async function executeRecovery(ctx, ledger, lifecycle, home, request) {
     confirm(request);

@@ -14,6 +14,7 @@ const value = (flag: string) => { const index = process.argv.indexOf(flag); asse
 const launcher = value('--launcher');
 const archive = value('--archive');
 const memoryMode = process.argv.includes('--memory');
+const scheduleMode = process.argv.includes('--schedule');
 const evidence = join(homedir(), '.expert-teams/data/dsh-session-inplace-reset/runs', `install-${randomUUID()}`);
 const home = join(evidence, 'isolated-home');
 const profile = join(home, 'profiles/web');
@@ -22,7 +23,7 @@ const note = (phase: string) => appendFileSync(join(evidence, 'progress.jsonl'),
 note('prepare isolated profile');
 await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'session-reset-install-check', private: true, type: 'module', dependencies: {}, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } }, null, 2));
 await writeFile(join(profile, 'cordis.patch.yml'), '[]\n');
-const environment = { ...process.env, DSH_HOME: home, ...(memoryMode ? { DSH_MEMORY_PROBE: 'isolated' } : {}) };
+const environment = { ...process.env, DSH_HOME: home, ...(memoryMode || scheduleMode ? { DSH_MEMORY_PROBE: 'isolated' } : {}) };
 const installer = spawnSync(process.execPath, [launcher, 'plugin', '--profile', 'web', 'add', archive, '--save-exact', '--offline', '--ignore-scripts'], { env: environment, encoding: 'utf8', timeout: 60000, windowsHide: true });
 assert.equal(installer.status, 0, 'Isolated package installation failed');
 note('offline installation complete');
@@ -31,7 +32,7 @@ const resolved = await realpath(installed);
 assert.ok(resolved.toLowerCase().includes('node_modules'), 'The check must use a normal installed package, not an external source link');
 const metadata = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));
 assert.equal(metadata.main, 'dist/index.js');
-if (memoryMode) {
+if (memoryMode || scheduleMode) {
   const probeRoot = join(evidence, 'memory-probe');
   await mkdir(probeRoot, { recursive: true });
   const source = await readFile(new URL('./fixtures/memory-probe.ts', import.meta.url), 'utf8');
@@ -115,6 +116,24 @@ try {
     await writeFile(join(evidence, 'memory-plugins.json'), JSON.stringify(plugins.map((item: any) => ({ moduleName: item.moduleName, fiberPhase: item.fiberPhase })), null, 2), { flag: 'wx' });
     assert.ok(plugins.some((item: any) => item.moduleName === '@local/reset-memory-probe' && item.fiberPhase === 'active'), 'Memory probe must be active');
     await runMemoryExperiment(first.call, evidence, process.argv.includes('--memory-large') ? [16, 32, 48] : [16], home);
+  }
+  if (scheduleMode) {
+    const { sessionId } = await first.call('resetMemoryProbe/action', { request: { operation: 'fixture', fixtureMiB: 4 } });
+    const create = (title: string) => first!.call('schedule/create', { request: { title, prompt: 'Isolated fixture only', timing: { kind: 'every', every_seconds: 3600 }, target: { kind: 'session', sessionId } } });
+    const active = await create('[reset-test] active schedule');
+    const originalPaused = await create('[reset-test] paused schedule');
+    const paused = await first.call('schedule/edit', { request: { id: originalPaused.id, action: 'update', patch: { active: false } } });
+    assert.equal(paused.status, 'paused');
+    const result = await first.call('sessionReset/sessionResetExecute', { request: { sessionId, confirmShortId: sessionId.slice(8, 16) } });
+    assert.equal(result.phase, 'DONE');
+    assert.equal(result.verified, true);
+    assert.equal(result.schedulesResumed, 1);
+    assert.equal(result.scheduleWarning, undefined);
+    const catalog = await first.call('schedule/catalog', {});
+    assert.deepEqual(catalog.find((row: any) => row.id === active.id)?.target, active.target);
+    assert.equal(catalog.find((row: any) => row.id === active.id)?.status, 'active');
+    assert.deepEqual(catalog.find((row: any) => row.id === paused.id), paused);
+    note('verified native schedule pause and resume across reset');
   }
   const saved = await first.call('sessionReset/sessionResetSaveEvaluationSettings', { request: { apiBase: 'http://127.0.0.1:9/evaluate', apiKey: expectedKey } });
   assert.equal(saved.hasSavedKey, true);

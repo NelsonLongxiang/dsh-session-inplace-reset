@@ -25,9 +25,28 @@ function fixture(status = 'idle') {
   owners.push(owner);
   const controller = { ctx: { fiber: ownerFiber }, agents: { resolveAgent: (id) => agents.get(id), resolveObservedAgent: (observation) => agents.get(observation?.header?.id) }, prompt: ({ sessionId }) => calls.push(`prompt:${sessionId}`), create: () => {} };
   const services = { agents: { get: (id) => agents.get(id) }, sessions: { get: (id) => sessions.get(id) }, agentLoop: loop, sessionController: controller };
-  const lifecycle = createSessionLifecycle({ get: (key) => services[key] }, symbols);
-  return { lifecycle, agents, sessions, other, loop, calls, controller, effects, owners };
+  const hooks = new Map();
+  const lifecycle = createSessionLifecycle({ get: (key) => services[key], on(name, fn) { hooks.set(name, fn); return () => hooks.delete(name); } }, symbols);
+  return { lifecycle, agents, sessions, other, loop, calls, controller, effects, owners, hooks };
 }
+
+test('scheduler admission stays fenced until the safe generation, while reset ownership stays exclusive', async () => {
+  const f = fixture();
+  const wake = f.hooks.get('schedule/resolve-agent');
+  const agent = f.agents.get('target');
+  await f.lifecycle.run('target', async (lease) => {
+    await assert.rejects(wake('target', () => assert.fail('scheduler must not reach the target')), /暂不接收定时任务/);
+    assert.throws(() => agent.followup({ source: { kind: 'schedule' } }), /定时任务未投递/);
+    assert.equal(await wake('other', () => f.other), f.other);
+    assert.ok(!f.calls.includes('followup'));
+    await lease.release();
+    lease.unfence();
+    assert.equal(await wake('target', () => 'safe generation'), 'safe generation');
+    await assert.rejects(f.lifecycle.run('target', () => assert.fail('reset must remain exclusive')), /重复提交/);
+  });
+  await f.lifecycle.dispose();
+  assert.equal(f.hooks.size, 0);
+});
 
 test('live idle session uses its ordered owner disposer and leaves other agents attached', async () => {
   const f = fixture();

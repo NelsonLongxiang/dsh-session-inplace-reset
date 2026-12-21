@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { executeReset, executeRecovery } from '../lib/reset.js';
 import { recoveryStatus, ResetJournal } from '../lib/reset-journal.ts';
 
-function fixture({ failCreate = false, failReleaseRuntime = false, activity = [], wrongPreset = false, bigMessages = 0, reportedBytes } = {}) {
+function fixture({ failCreate = false, failReleaseRuntime = false, activity = [], wrongPreset = false, bigMessages = 0, reportedBytes, stalePreset = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsh-reset-isolated-'));
   const id = 'session-11111111-1111-1111-1111-111111111111';
   const forkId = 'session-22222222-2222-2222-2222-222222222222';
@@ -24,11 +24,12 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
   let locked = false;
   let released = false;
   let forkCalls = 0;
+  let dataForkCalls = 0;
   const forkRequests = [];
   const lifecycle = {
     async run(sid, operation) {
       if (sid === id) { assert.equal(locked, false); locked = true; }
-      try { return await operation({ release: async () => { released = true; agents.delete(sid); } }); }
+      try { return await operation({ release: async () => { released = true; agents.delete(sid); }, unfence() {} }); }
       finally { if (sid === id) locked = false; }
     },
     async releaseCurrent(sid) { if (failReleaseRuntime) throw new Error('injected release failure'); agents.delete(sid); },
@@ -50,6 +51,7 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
       forkCalls++;
       observeCallsAtFork ??= observeCalls;
       forkRequests.push(request);
+      if (stalePreset) throw new Error('agent-preset/not-found: Unknown agent preset: ptc-no-delegation');
       const source = JSON.parse(readFileSync(file(id), 'utf8'));
       const cut = request.atSeq === undefined ? source.events.length : source.events.findIndex((event) => event.seq === request.atSeq) + 1;
       assert.ok(cut > 0, 'fork boundary must name an existing event');
@@ -79,12 +81,12 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
   const ctx = {
     get: (name) => services[name],
     waterfall: async () => activity,
-    sessionQuery: { async observeSession(sid) { observeCalls++; return { ...JSON.parse(readFileSync(file(sid), 'utf8')), [Symbol.dispose]() {} }; } },
+    sessionQuery: { async observeSession(sid) { observeCalls++; const stored = JSON.parse(readFileSync(file(sid), 'utf8')); return { ...stored, data: { async fork(childId, { at }) { dataForkCalls++; save(childId, { header: { ...stored.header, id: childId }, events: stored.events.slice(0, at + 1) }); return { close: async () => {} }; } }, [Symbol.dispose]() {} }; } },
   };
   const rows = [];
   const ledger = { append(record) { const row = { at: rows.length + 1, ...record }; rows.push(row); return row; } };
   const run = (options = {}, request = {}) => executeReset(ctx, ledger, lifecycle, home, { sessionId: id, confirmShortId: id.slice(8, 16), ...request }, { defaultK: 12, handoffHardCapKB: 512, buildHandoff: () => ({ k: 12, recent_messages: [{ role: 'user', text: 'task history' }] }), ...options });
-  return { home, file, id, run, bytes, rows, agents, ctx, ledger, lifecycle, services, released: () => released, forkCalls: () => forkCalls, forkRequests, observeCalls: () => observeCalls, observeCallsAtFork: () => observeCallsAtFork };
+  return { home, file, id, run, bytes, rows, agents, ctx, ledger, lifecycle, services, released: () => released, forkCalls: () => forkCalls, forkRequests, observeCalls: () => observeCalls, observeCallsAtFork: () => observeCallsAtFork, dataForkCalls: () => dataForkCalls };
 }
 
 test('reset completes only after a new one-turn handoff is durably read back', async () => {
@@ -225,6 +227,17 @@ test('a committed reset reports releaseWarning without reversing the transaction
   assert.equal(again.phase, 'DONE');
 });
 
+test('a stale source preset falls back to a data fork and still resets verified', async () => {
+  const f = fixture({ stalePreset: true });
+  const value = await f.run();
+  assert.equal(value.phase, 'DONE');
+  assert.equal(value.verified, true);
+  assert.equal(f.forkCalls(), 1, 'host fork is attempted first');
+  assert.equal(f.dataForkCalls(), 1, 'preset refusal uses the data fork fallback');
+  assert.ok(existsSync(f.file(value.forkId)), 'fallback backup is stored');
+  assert.equal(value.after.totalTurns, 1);
+});
+
 test('creation failure preserves the failed generation and restores exact original bytes', async () => {
   const f = fixture({ failCreate: true });
   await assert.rejects(f.run(), /已恢复原日志/);
@@ -267,6 +280,102 @@ test('failed automatic recovery is HALTED, blocks another reset, and can be expl
   assert.equal(value.verified, true);
   assert.deepEqual(readFileSync(f.file(f.id)), f.bytes);
   assert.equal(recoveryStatus(f.home, f.id).operations.length, 0);
+});
+
+function mockSchedules(f, { failResume = false, conflictOnPause, conflictOnResume, executionActive = false } = {}) {
+  const task = (id, status, sessionId = f.id) => ({ id, status, target: { kind: 'session', sessionId }, updatedAt: 'original' });
+  const rows = [task('first', 'active'), task('second', 'active'), task('prior-paused', 'paused'), task('prior-ended', 'ended'), task('other', 'active', 'other')];
+  rows[0].executionActive = executionActive;
+  const calls = [];
+  f.ctx.waterfall = async (_name, { sessionId }) => {
+    const items = rows.filter(row => row.status === 'active' && row.target.sessionId === sessionId).map(({ id }) => ({ id }));
+    return items.length ? [{ kind: 'schedule', items }] : [];
+  };
+  f.services.schedule = {
+    async catalog() { return structuredClone(rows); },
+    async edit({ id, expectedUpdatedAt, patch }, actor) {
+      assert.equal(actor, f.id);
+      const row = rows.find(row => row.id === id);
+      calls.push([id, patch.active]);
+      if (patch.active && failResume) throw new Error('no next occurrence');
+      if (patch.active && id === conflictOnResume) row.updatedAt = 'changed-by-operator';
+      if (!patch.active && id === conflictOnPause || row.updatedAt !== expectedUpdatedAt) return { code: 'schedule_conflict' };
+      if (patch.active) assert.ok(!f.agents.has(f.id), 'do not re-arm against the rebuilt runtime');
+      row.status = patch.active ? 'active' : 'paused';
+      row.updatedAt = patch.active ? 'resumed' : 'paused-version';
+      return structuredClone(row);
+    },
+  };
+  const fork = f.services.sessionController.fork;
+  f.services.sessionController.fork = (request) => {
+    assert.deepEqual(rows.slice(0, 2).map(row => row.status), ['paused', 'paused']);
+    return fork(request);
+  };
+  return { rows, calls };
+}
+
+test('reset pauses only its active schedules before backup and re-arms the same tasks after release', async () => {
+  const f = fixture();
+  const { rows, calls } = mockSchedules(f);
+  const receipt = await f.run();
+  assert.equal(receipt.schedulesResumed, 2);
+  assert.deepEqual(calls, [['first', false], ['second', false], ['first', true], ['second', true]]);
+  assert.deepEqual(rows.map(row => row.status), ['active', 'active', 'paused', 'ended', 'active']);
+  assert.equal(f.rows.filter(row => row.step === 'SCHEDULE_PAUSE' && row.state === 'INTENT').length, 2);
+});
+
+test('busy schedules refuse before any task edit or backup', async () => {
+  const f = fixture();
+  const { calls } = mockSchedules(f, { executionActive: true });
+  await assert.rejects(f.run(), /定时任务在执行/);
+  assert.deepEqual(calls, []);
+  assert.equal(f.forkCalls(), 0);
+});
+
+test('a partial pause is compensated without forking on a schedule version conflict', async () => {
+  const f = fixture();
+  const { rows, calls } = mockSchedules(f, { conflictOnPause: 'second' });
+  await assert.rejects(f.run(), /second.*状态已变化/);
+  assert.equal(f.forkCalls(), 0);
+  assert.deepEqual(calls, [['first', false], ['second', false], ['first', true]]);
+  assert.deepEqual(rows.slice(0, 2).map(row => row.status), ['active', 'active']);
+});
+
+test('schedules resume after verified rollback, never while the rebuilt runtime cannot be released', async () => {
+  const rolledBack = fixture({ failCreate: true });
+  const { rows } = mockSchedules(rolledBack);
+  await assert.rejects(rolledBack.run(), /已恢复原日志/);
+  assert.deepEqual(rows.slice(0, 2).map(row => row.status), ['active', 'active']);
+  assert.deepEqual(readFileSync(rolledBack.file(rolledBack.id)), rolledBack.bytes);
+
+  const unreleased = fixture({ failReleaseRuntime: true });
+  const { calls } = mockSchedules(unreleased);
+  const receipt = await unreleased.run();
+  assert.equal(receipt.phase, 'DONE');
+  assert.match(receipt.scheduleWarning, /请先确认会话已安全恢复/);
+  assert.deepEqual(calls, [['first', false], ['second', false]]);
+});
+
+test('a resume conflict does not overwrite the operator or reverse a committed reset', async () => {
+  const f = fixture();
+  const { rows } = mockSchedules(f, { conflictOnResume: 'first' });
+  const receipt = await f.run();
+  assert.equal(receipt.phase, 'DONE');
+  assert.equal(receipt.schedulesResumed, 1);
+  assert.match(receipt.scheduleWarning, /first/);
+  assert.equal(rows[0].updatedAt, 'changed-by-operator');
+  assert.equal(rows[0].status, 'paused');
+  assert.equal(ResetJournal.load(f.home, receipt.operationId).phase(), 'committed');
+});
+
+test('a schedule with no next occurrence stays paused and is reported without undoing the reset', async () => {
+  const f = fixture();
+  const { rows } = mockSchedules(f, { failResume: true });
+  const receipt = await f.run();
+  assert.equal(receipt.phase, 'DONE');
+  assert.equal(receipt.schedulesResumed, undefined);
+  assert.match(receipt.scheduleWarning, /first、second/);
+  assert.deepEqual(rows.slice(0, 2).map(row => row.status), ['paused', 'paused']);
 });
 
 test('background activity refuses before creating any backup or changing source data', async () => {

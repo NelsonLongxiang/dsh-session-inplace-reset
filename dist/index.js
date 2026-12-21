@@ -36,8 +36,10 @@ try {
 catch {
     hostRequire = createRequire(process.argv[1]);
 }
-const Schema = hostRequire('@deepseek-ai/schemastery').default ?? hostRequire('@deepseek-ai/schemastery');
 import { pathToFileURL } from 'node:url';
+// Schemastery's CJS entry synchronously requires ESM Cosmokit; finish that import before parallel host loading reaches it.
+await import(__rewriteRelativeImportExtension(pathToFileURL(createRequire(hostRequire.resolve('@deepseek-ai/schemastery')).resolve('@deepseek-ai/cosmokit')).href, true));
+const Schema = hostRequire('@deepseek-ai/schemastery').default ?? hostRequire('@deepseek-ai/schemastery');
 // fix: cordis 是 ESM-only，CJS hostRequire 在宿主 Promise.all 动态 import 并发时会撞
 // ERR_INTERNAL_ASSERTION（module status 0 竞态）。改为顺序 await import 破竞态。
 // .223 已热修验证（.bak-esmrequire-20261113 / 20261114）。

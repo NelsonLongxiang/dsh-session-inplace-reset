@@ -8,7 +8,7 @@ import type { EvaluationSettingsView } from '../lib/evaluation-settings.ts';
 
 import type { recoveryStatus, listRecoveryStatus } from '../lib/reset-journal.ts';
 
-type Complete = { ok: true; phase: 'DONE'; verified: true; sameId: true; sessionId: string; before: { totalTurns: number | null; totalEvents: number }; after: { totalTurns: number; totalEvents: number; agentPreset?: string | null }; forkId?: string; backupTrimmedToSeq?: number; operationId?: string; auditWarning?: string; handoffMode?: 'model' | 'recent'; modelReportId?: string; modelSourceHash?: string; memory?: ResetMemoryReport };
+type Complete = { ok: true; phase: 'DONE'; verified: true; sameId: true; sessionId: string; before: { totalTurns: number | null; totalEvents: number }; after: { totalTurns: number; totalEvents: number; agentPreset?: string | null }; forkId?: string; backupTrimmedToSeq?: number; operationId?: string; auditWarning?: string; releaseWarning?: string; schedulesResumed?: number; scheduleWarning?: string; handoffMode?: 'model' | 'recent'; modelReportId?: string; modelSourceHash?: string; memory?: ResetMemoryReport };
 type Recovered = { ok: true; phase: 'RECOVERED'; verified: true; sameId: true; sessionId: string; operationId: string; after?: { totalTurns: number; totalEvents: number }; auditWarning?: string };
 type RecoveryView = ReturnType<typeof recoveryStatus> & { warnings: string[] };
 type RecoveryIndexView = ReturnType<typeof listRecoveryStatus> & { warnings: string[] };
@@ -91,8 +91,8 @@ window.__ModuleLoader__.load({
     const autoSnapshot = () => autoCache;
     const autoActive = (sessionId: string) => { const run = autoRuns.get(sessionId); return !!run && (run.phase === 'evaluating' || run.phase === 'executing'); };
     const saveReceipt = (id: string, title: string | undefined, value: Complete) => {
-      const { ok, phase, verified, sameId, sessionId, before, after, forkId, operationId, auditWarning, handoffMode, modelReportId, modelSourceHash, memory } = value;
-      try { window.sessionStorage.setItem(completedKey, JSON.stringify({ sessionId: id, displayTitle: title, completed: { ok, phase, verified, sameId, sessionId, before, after, forkId, operationId, auditWarning, handoffMode, modelReportId, modelSourceHash, memory } })); } catch { /* 后台回执仅尽力保存；弹窗与浮标已直接展示结果。 */ }
+      const { ok, phase, verified, sameId, sessionId, before, after, forkId, backupTrimmedToSeq, operationId, auditWarning, releaseWarning, schedulesResumed, scheduleWarning, handoffMode, modelReportId, modelSourceHash, memory } = value;
+      try { window.sessionStorage.setItem(completedKey, JSON.stringify({ sessionId: id, displayTitle: title, completed: { ok, phase, verified, sameId, sessionId, before, after, forkId, backupTrimmedToSeq, operationId, auditWarning, releaseWarning, schedulesResumed, scheduleWarning, handoffMode, modelReportId, modelSourceHash, memory } })); } catch { /* 后台回执仅尽力保存；弹窗与浮标已直接展示结果。 */ }
     };
     /** 自动模式的执行链：评估仅在完整通过时应用候选，从不退回近期采样。 */
     async function startAutoReset(sessionId: string, displayTitle: string | undefined, mode: AutoMode, agentPreset: string) {
@@ -479,7 +479,7 @@ window.__ModuleLoader__.load({
             ),
           ),
           (!shown || !!recovery?.operations.length) && h(React.Fragment, null,
-            h('p', null, recoveryOnly ? '恢复会先保留原位的新内容，再按摘要校验原日志。' : '重置前会验证完整历史备份。正在运行或无法安全释放的会话会拒绝操作。'),
+            h('p', null, recoveryOnly ? '恢复会先保留原位的新内容，再按摘要校验原日志。' : '重置前会验证历史备份。投递到此会话的已启用定时任务会临时暂停，安全完成后恢复。正在运行或无法安全释放的会话会拒绝操作。'),
             h('label', { htmlFor: 'inplace-reset-confirm' }, `输入 ${shortId} 确认所选会话`),
             h('input', {
               id: 'inplace-reset-confirm',
@@ -500,6 +500,9 @@ window.__ModuleLoader__.load({
             ),
             shown.phase === 'NOT_RESET' && h('p', null, shown.note),
             shown.phase !== 'NOT_RESET' && shown.auditWarning && h('p', { role: 'alert' }, shown.auditWarning),
+            shown.phase === 'DONE' && shown.releaseWarning && h('p', { role: 'alert' }, shown.releaseWarning),
+            shown.phase === 'DONE' && !!shown.schedulesResumed && h('p', null, `已恢复 ${shown.schedulesResumed} 个定时任务。`),
+            shown.phase === 'DONE' && shown.scheduleWarning && h('p', { role: 'alert' }, shown.scheduleWarning),
             shown.phase === 'DONE' && shown.handoffMode === 'model' && h('p', { 'data-inplace-reset-applied-model': shown.modelReportId }, `交接来源：模型候选 ${shown.modelReportId}`),
             shown.phase === 'DONE' && shown.after.agentPreset && h('p', { 'data-inplace-reset-after-preset': shown.after.agentPreset }, `重生后的 Agent 预设：${shown.after.agentPreset}`),
             shown.phase === 'DONE' && shown.forkId && h('p', { style: { overflowWrap: 'anywhere' } }, `历史备份：${shown.forkId}`),
