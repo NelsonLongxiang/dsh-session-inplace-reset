@@ -8,7 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { executeReset, executeRecovery } from '../lib/reset.js';
 import { recoveryStatus, ResetJournal } from '../lib/reset-journal.ts';
 
-function fixture({ failCreate = false, failReleaseRuntime = false, activity = [], wrongPreset = false, bigMessages = 0, reportedBytes, stalePreset = false } = {}) {
+function fixture({ failCreate = false, failReleaseRuntime = false, activity = [], wrongPreset = false, bigMessages = 0, reportedBytes, stalePreset = false, unhealthyAfterRelease = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsh-reset-isolated-'));
   const id = 'session-11111111-1111-1111-1111-111111111111';
   const forkId = 'session-22222222-2222-2222-2222-222222222222';
@@ -23,6 +23,7 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
   const agents = new Map();
   let locked = false;
   let released = false;
+  let releasedCurrent = false;
   let forkCalls = 0;
   let dataForkCalls = 0;
   const forkRequests = [];
@@ -32,14 +33,18 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
       try { return await operation({ release: async () => { released = true; agents.delete(sid); }, unfence() {} }); }
       finally { if (sid === id) locked = false; }
     },
-    async releaseCurrent(sid) { if (failReleaseRuntime) throw new Error('injected release failure'); agents.delete(sid); },
+    async releaseCurrent(sid) { if (failReleaseRuntime) throw new Error('injected release failure'); releasedCurrent = true; agents.delete(sid); },
   };
   let observeCalls = 0;
   let observeCallsAtFork;
   const persistence = {
     async flush() {},
     async stat(sid) { return existsSync(file(sid)) ? { sizeBytes: sid === id ? (reportedBytes ?? readFileSync(file(sid)).length) : readFileSync(file(sid)).length } : undefined; },
-    async open(sid) { const load = () => JSON.parse(readFileSync(file(sid), 'utf8')); return { header: load().header, read: async (from = 0) => ({ events: load().events.filter((event) => event.seq >= from) }), close: async () => {} }; },
+    async open(sid) {
+      if (sid === id && unhealthyAfterRelease && releasedCurrent) return { header: { id }, read: async () => ({ events: [] }), close: async () => {} };
+      const load = () => JSON.parse(readFileSync(file(sid), 'utf8'));
+      return { header: load().header, read: async (from = 0) => ({ events: load().events.filter((event) => event.seq >= from) }), close: async () => {} };
+    },
   };
   const controller = {
     async projections({ sessionId }) {
@@ -77,7 +82,15 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
     if (!['standard', 'minimal', 'broken'].includes(id)) throw new Error('Unknown agent preset');
     return { id, ...(id === 'broken' ? { broken: 'injected activation error' } : {}) };
   } };
-  const services = { agentPresets: presets, agents: { get: (sid) => agents.get(sid) }, sessionPersistence: persistence, sessionController: controller, workspaceRegistry: { archiveSession: async () => {} } };
+  const archived = new Set();
+  const workspaceSessions = new Set([forkId]);
+  const workspaceRegistry = {
+    get archivedSessionIds() { return [...archived]; },
+    async archiveSession(sid) { archived.add(sid); },
+    async unarchiveSession(sid) { archived.delete(sid); },
+    list() { return [{ get sessionIds() { return [...workspaceSessions]; }, async detachSession(sid) { workspaceSessions.delete(sid); } }]; },
+  };
+  const services = { agentPresets: presets, agents: { get: (sid) => agents.get(sid) }, sessionPersistence: persistence, sessionController: controller, workspaceRegistry };
   const ctx = {
     get: (name) => services[name],
     waterfall: async () => activity,
@@ -86,7 +99,7 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
   const rows = [];
   const ledger = { append(record) { const row = { at: rows.length + 1, ...record }; rows.push(row); return row; } };
   const run = (options = {}, request = {}) => executeReset(ctx, ledger, lifecycle, home, { sessionId: id, confirmShortId: id.slice(8, 16), ...request }, { defaultK: 12, handoffHardCapKB: 512, buildHandoff: () => ({ k: 12, recent_messages: [{ role: 'user', text: 'task history' }] }), ...options });
-  return { home, file, id, run, bytes, rows, agents, ctx, ledger, lifecycle, services, released: () => released, forkCalls: () => forkCalls, forkRequests, observeCalls: () => observeCalls, observeCallsAtFork: () => observeCallsAtFork, dataForkCalls: () => dataForkCalls };
+  return { home, file, id, run, bytes, rows, agents, ctx, ledger, lifecycle, services, archived, workspaceSessions, released: () => released, forkCalls: () => forkCalls, forkRequests, observeCalls: () => observeCalls, observeCallsAtFork: () => observeCallsAtFork, dataForkCalls: () => dataForkCalls };
 }
 
 test('reset completes only after a new one-turn handoff is durably read back', async () => {
@@ -103,6 +116,11 @@ test('reset completes only after a new one-turn handoff is durably read back', a
   assert.deepEqual(readFileSync(join(value.quarantine, 'original', 'sessions', 'bucket', f.id, 'session.json')), f.bytes);
   assert.equal(f.rows.at(-1).state, 'DONE');
   assert.equal(value.releaseWarning, undefined, 'runtime release must succeed on the happy path');
+  assert.equal(value.backupDeleted, true, 'healthy reset deletes the archived backup fork');
+  assert.equal(existsSync(f.file(value.forkId)), false, 'backup fork storage is removed');
+  assert.equal(f.archived.has(value.forkId), false, 'fork leaves the archive set');
+  assert.equal(f.workspaceSessions.has(value.forkId), false, 'fork is detached from its workspace');
+  assert.equal(f.rows.find((row) => row.step === 'ARCHIVE_DELETE').state, 'DONE');
   assert.equal(f.agents.has(f.id), false, 'committed reset must release the rebuilt runtime so the next materialization cold-reads the log (seam turn-rewind fix)');
   assert.ok(f.rows.some((row) => row.step === 'RELEASE_RUNTIME' && row.state === 'DONE'));
 });
@@ -139,14 +157,14 @@ test('an oversized source never materializes the full log and still resets verif
   const trimmedTo = value.backupTrimmedToSeq;
   assert.ok(Number.isSafeInteger(trimmedTo) && trimmedTo >= 0 && trimmedTo < value.before.totalEvents - 1, 'oversized fork must cut before the last event');
   assert.equal(f.forkRequests.at(-1).atSeq, trimmedTo, 'fork is bounded to the estimated boundary');
-  const snapshot = JSON.parse(readFileSync(f.file(value.forkId), 'utf8'));
-  assert.equal(snapshot.events.at(-1).seq, trimmedTo, 'snapshot holds exactly the bounded prefix');
-  assert.ok(snapshot.events.length < value.before.totalEvents);
+  assert.equal(value.backupDeleted, true, 'oversized backup fork is deleted after verified reset');
+  assert.equal(existsSync(f.file(value.forkId)), false);
   const forkRow = f.rows.find((row) => row.step === 'FORK');
   assert.equal(forkRow.detail.trimmedToSeq, trimmedTo);
   assert.ok(forkRow.detail.skippedEvents > 0);
   const verifyRow = f.rows.find((row) => row.step === 'VERIFY_F');
   assert.equal(verifyRow.detail.mode, 'structural', 'oversized backups verify structurally; integrity is guaranteed by the byte-exact quarantine original');
+  assert.equal(verifyRow.detail.verifiedCount, trimmedTo + 1);
   const handoff = JSON.parse(readFileSync(f.file(f.id), 'utf8')).events.find((event) => event.type === 'user/message').data.content[0].text;
   assert.ok(handoff.includes('已裁剪') && handoff.includes(String(trimmedTo)), 'the rebuilt handoff names the trimmed snapshot and the preserved original');
   assert.deepEqual(readFileSync(join(value.quarantine, 'original', 'sessions', 'bucket', f.id, 'session.json')), f.bytes, 'full original remains byte-exact in quarantine');
@@ -218,6 +236,10 @@ test('a committed reset reports releaseWarning without reversing the transaction
   assert.equal(value.verified, true);
   assert.match(value.releaseWarning, /injected release failure/);
   assert.match(value.releaseWarning, /请重新打开会话后再续写/);
+  assert.equal(value.backupDeleted, undefined, 'unreleased runtime keeps the archived backup');
+  assert.match(value.cleanupWarning, /已保留归档备份会话/);
+  assert.ok(existsSync(f.file(value.forkId)));
+  assert.equal(f.archived.has(value.forkId), true);
   const row = f.rows.find((r) => r.step === 'RELEASE_RUNTIME');
   assert.equal(row.state, 'WARN');
   assert.match(row.error, /injected release failure/);
@@ -227,6 +249,19 @@ test('a committed reset reports releaseWarning without reversing the transaction
   assert.equal(again.phase, 'DONE');
 });
 
+test('an unhealthy original keeps the archived backup instead of deleting it', async () => {
+  const f = fixture({ unhealthyAfterRelease: true });
+  const value = await f.run();
+  assert.equal(value.phase, 'DONE');
+  assert.equal(value.verified, true);
+  assert.equal(value.backupDeleted, undefined);
+  assert.match(value.cleanupWarning, /原会话提交后校验未通过/);
+  assert.ok(existsSync(f.file(value.forkId)), 'backup fork remains stored');
+  assert.equal(f.archived.has(value.forkId), true);
+  assert.equal(f.workspaceSessions.has(value.forkId), true);
+  assert.equal(f.rows.find((row) => row.step === 'ARCHIVE_DELETE').state, 'SKIPPED');
+});
+
 test('a stale source preset falls back to a data fork and still resets verified', async () => {
   const f = fixture({ stalePreset: true });
   const value = await f.run();
@@ -234,7 +269,9 @@ test('a stale source preset falls back to a data fork and still resets verified'
   assert.equal(value.verified, true);
   assert.equal(f.forkCalls(), 1, 'host fork is attempted first');
   assert.equal(f.dataForkCalls(), 1, 'preset refusal uses the data fork fallback');
-  assert.ok(existsSync(f.file(value.forkId)), 'fallback backup is stored');
+  assert.equal(value.backupDeleted, true, 'fallback backup is archived then deleted after verified reset');
+  assert.equal(existsSync(f.file(value.forkId)), false, 'fallback backup storage is removed');
+  assert.equal(f.archived.has(value.forkId), false);
   assert.equal(value.after.totalTurns, 1);
 });
 

@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { runBackupPhase, isOversized, forkSnapshotLimitBytes } from './backup.js';
 import { assertSessionId } from "./session-id.js";
-import { ResetJournal, recoveryStatus } from "./reset-journal.js";
+import { ResetJournal, recoveryStatus, sessionEntities } from "./reset-journal.js";
 import { observedAgentPreset, optionalAgentPreset, resetAgentPreset } from "./agent-preset.js";
 import { withResetSchedules } from "./reset-schedules.js";
 const message = (error) => error instanceof Error ? error.message : String(error);
@@ -37,6 +39,50 @@ function history(ledger, row) {
     catch {
         return '历史账本追加失败，事务记录仍保留';
     }
+}
+async function originalSessionHealthy(ctx, sessionId, agentPreset, handoffText) {
+    const reader = await ctx.get('sessionPersistence').open(sessionId, 'read');
+    try {
+        if (reader.header?.id !== sessionId)
+            return false;
+        const saved = await reader.read(0);
+        const events = saved?.events;
+        if (!Array.isArray(events) || !events.length || events.at(-1)?.type !== 'turn/end')
+            return false;
+        if (events.filter((event) => event.type === 'turn/start').length !== 1)
+            return false;
+        if (events.some((event) => event.type.startsWith('tool/ptc-dispatch')))
+            return false;
+        if (agentPreset !== undefined && observedAgentPreset({ header: reader.header, events }) !== agentPreset)
+            return false;
+        return events.some((event) => event.type === 'user/message' && event.data?.content?.some((part) => part.text === handoffText));
+    }
+    finally {
+        await reader.close();
+    }
+}
+async function deleteArchivedFork(ctx, home, sourceId, forkId) {
+    if (forkId === sourceId)
+        throw new Error('拒绝删除原会话');
+    const paths = sessionEntities(home, forkId);
+    for (const path of paths) {
+        const target = join(home, path);
+        if (existsSync(target) && lstatSync(target).isSymbolicLink())
+            throw new Error(`备份会话路径含链接，未删除：${path}`);
+    }
+    for (const path of paths) {
+        const target = join(home, path);
+        if (existsSync(target))
+            rmSync(target, { recursive: true, force: true });
+    }
+    const registry = ctx.get('workspaceRegistry');
+    for (const workspace of registry.list?.() ?? []) {
+        if (workspace?.sessionIds?.includes(forkId) && typeof workspace.detachSession === 'function')
+            await workspace.detachSession(forkId);
+    }
+    if (typeof registry.unarchiveSession === 'function')
+        await registry.unarchiveSession(forkId);
+    return paths.length;
 }
 export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
     confirm(request);
@@ -128,7 +174,30 @@ export async function executeReset(ctx, ledger, lifecycle, home, request, cfg) {
                 releaseWarning = `新会话运行时未释放（${message(error)}）；请重新打开会话后再续写，否则轮号可能回退`;
             }
             history(ledger, { operationId, sessionId, step: 'RELEASE_RUNTIME', state: releaseWarning ? 'WARN' : 'DONE', ...(releaseWarning ? { error: releaseWarning } : {}) });
-            return { ...result, ...(auditWarning ? { auditWarning } : {}), ...(releaseWarning ? { releaseWarning } : {}) };
+            let backupDeleted = false;
+            let cleanupWarning;
+            if (releaseWarning) {
+                cleanupWarning = '新会话运行时未释放，已保留归档备份会话';
+                history(ledger, { operationId, sessionId, step: 'ARCHIVE_DELETE', state: 'SKIPPED', forkId: backup.forkId, error: cleanupWarning });
+            }
+            else {
+                try {
+                    if (!await originalSessionHealthy(ctx, sessionId, agentPreset, text)) {
+                        cleanupWarning = '原会话提交后校验未通过，已保留归档备份会话';
+                        history(ledger, { operationId, sessionId, step: 'ARCHIVE_DELETE', state: 'SKIPPED', forkId: backup.forkId, error: cleanupWarning });
+                    }
+                    else {
+                        await deleteArchivedFork(ctx, home, sessionId, backup.forkId);
+                        backupDeleted = true;
+                        history(ledger, { operationId, sessionId, step: 'ARCHIVE_DELETE', state: 'DONE', forkId: backup.forkId });
+                    }
+                }
+                catch (error) {
+                    cleanupWarning = `归档备份会话自动删除未完成（${message(error)}）；原会话已重置，请检查归档列表`;
+                    history(ledger, { operationId, sessionId, step: 'ARCHIVE_DELETE', state: 'WARN', forkId: backup.forkId, error: message(error) });
+                }
+            }
+            return { ...result, ...(backupDeleted ? { backupDeleted: true } : {}), ...(auditWarning ? { auditWarning } : {}), ...(releaseWarning ? { releaseWarning } : {}), ...(cleanupWarning ? { cleanupWarning } : {}) };
         }
         catch (error) {
             if (journal) {
