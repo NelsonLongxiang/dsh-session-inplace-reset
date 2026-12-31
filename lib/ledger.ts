@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync,
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
-export interface OperationLedger { append(record: Record<string, unknown>): any }
+export interface OperationLedger { readonly rows: readonly Record<string, unknown>[]; append(record: Record<string, unknown>): any }
 /** Historical damaged tails stay untouched; each process writes a fresh, fsynced generation. */
 export class Ledger implements OperationLedger {
   readonly rows: Record<string, unknown>[] = [];

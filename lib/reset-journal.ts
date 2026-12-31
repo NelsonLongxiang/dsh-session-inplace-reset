@@ -12,6 +12,12 @@ const operationPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const phases: Phase[] = ['prepared', 'quarantining', 'quarantined', 'rebuilding', 'recovering', 'recovery_required', 'committed', 'recovered'];
 const terminal = (phase: Phase) => phase === 'committed' || phase === 'recovered';
 const slash = (value: string) => value.replace(/\\/g, '/');
+/**
+ * What the Host has folded from the session's log. It writes this file whenever it likes, also just after the runtime was released, and binds it to
+ * the log's creation time, so it never takes that of one generation for another's. Therefore it is no original: it is neither verified nor put back,
+ * only set aside, and the Host builds it anew. The manifests of 0.13.11 and before name it among the originals.
+ */
+const derivedCache = (sessionId: string) => `storages/session_projcache/sessions/${sessionId}.json`;
 
 function noLinks(root: string, path: string) {
   const rel = relative(root, path);
@@ -34,9 +40,10 @@ function durableNew(path: string, value: unknown) {
 function allowedPath(path: string, sessionId: string) {
   const parts = path.split('/');
   return (parts.length === 3 && parts[0] === 'sessions' && parts[1] !== '..' && parts[1] !== '.' && !!parts[1] && parts[2] === sessionId)
-    || path === `storages/session_projcache/sessions/${sessionId}.json` || path === `rewind-snapshots/${sessionId}`;
+    || path === derivedCache(sessionId) || path === `rewind-snapshots/${sessionId}`;
 }
-export function sessionEntities(home: string, sessionId: string): string[] {
+/** What is kept under a session's id. Without `cache` its originals only: then a link on the way to the derived cache keeps nothing from coming back. */
+export function sessionEntities(home: string, sessionId: string, cache = true): string[] {
   assertSessionId(sessionId);
   const paths: string[] = [];
   const root = join(home, 'sessions');
@@ -45,11 +52,12 @@ export function sessionEntities(home: string, sessionId: string): string[] {
     if (bucket.isDirectory() && existsSync(join(root, bucket.name, sessionId))) paths.push(slash(relative(home, join(root, bucket.name, sessionId))));
   }
   if (paths.length > 1) throw new Error('同ID存在多个日志实体，未修改存储');
-  for (const path of [`storages/session_projcache/sessions/${sessionId}.json`, `rewind-snapshots/${sessionId}`]) if (existsSync(join(home, path))) paths.push(path);
+  for (const path of [...(cache ? [derivedCache(sessionId)] : []), `rewind-snapshots/${sessionId}`]) if (existsSync(join(home, path))) paths.push(path);
   for (const path of paths) noLinks(home, join(home, path));
   return paths;
 }
-export async function fingerprint(path: string): Promise<Fingerprint> {
+/** @param without one file counts without its last bytes. */
+export async function fingerprint(path: string, without?: { name: string; bytes: number }): Promise<Fingerprint> {
   const hash = createHash('sha256');
   let bytes = 0, files = 0;
   async function visit(current: string, name: string): Promise<void> {
@@ -59,8 +67,9 @@ export async function fingerprint(path: string): Promise<Fingerprint> {
       hash.update(JSON.stringify(['directory', name]));
       for (const child of readdirSync(current).sort()) await visit(join(current, child), `${name}/${child}`);
     } else if (info.isFile()) {
-      hash.update(JSON.stringify(['file', name, info.size]));
-      for await (const chunk of createReadStream(current)) hash.update(chunk);
+      const size = info.size - (without?.name === name ? without.bytes : 0);
+      hash.update(JSON.stringify(['file', name, size]));
+      for await (const chunk of createReadStream(current, size < info.size ? { end: size - 1 } : undefined)) hash.update(chunk);
       const after = lstatSync(current);
       if (after.size !== info.size || after.mtimeMs !== info.mtimeMs) throw new Error('校验期间原件变化，已停止');
       bytes += info.size; files++;
@@ -71,6 +80,18 @@ export async function fingerprint(path: string): Promise<Fingerprint> {
 }
 async function matches(path: string, original: Fingerprint): Promise<boolean> {
   return existsSync(path) && (await fingerprint(path)).sha256 === original.sha256;
+}
+const bytesOf = (path: string): number => { const info = lstatSync(path); return info.isDirectory() ? readdirSync(path).reduce((sum, name) => sum + bytesOf(join(path, name)), 0) : info.size; };
+/** Whether a session's folder is the whole original with more behind one of its files: the Host only ever adds to a log. */
+async function goesOnFrom(path: string, original: Fingerprint): Promise<boolean> {
+  if (!existsSync(path)) return false;
+  const more = bytesOf(path) - original.bytes;
+  if (more <= 0) return false;
+  for (const name of readdirSync(path)) {
+    const { size } = lstatSync(join(path, name));
+    if (size > more && (await fingerprint(path, { name: `/${name}`, bytes: more })).sha256 === original.sha256) return true;
+  }
+  return false;
 }
 
 export class ResetJournal {
@@ -87,8 +108,10 @@ export class ResetJournal {
   static async create(home: string, sessionId: string, operationId: string, backupId: string) {
     home = resolve(home); assertSessionId(sessionId); assertSessionId(backupId);
     if (!operationPattern.test(operationId)) throw new Error('无效的操作ID');
-    const paths = sessionEntities(home, sessionId);
+    const paths = sessionEntities(home, sessionId, false);
     if (!paths.some((path) => path.startsWith('sessions/'))) throw new Error('未找到原日志实体，未隔离');
+    // The derived cache is only set aside, but not through a link, also where there is no such file yet: the Host may write it later on.
+    noLinks(home, join(home, derivedCache(sessionId)));
     const entries = [];
     for (const path of paths) entries.push({ path, original: await fingerprint(join(home, path)) });
     const journal = new ResetJournal(home, { format: 1, sessionId, operationId, backupId, createdAt: new Date().toISOString(), entries });
@@ -140,6 +163,13 @@ export class ResetJournal {
     const sequence = events.length + 1;
     durableNew(join(this.directory, 'events', `${String(sequence).padStart(8, '0')}-${randomUUID()}.json`), { operationId: this.manifest.operationId, sequence, phase, at: new Date().toISOString(), detail });
   }
+  private originals(): Entry[] { return this.manifest.entries.filter((entry) => entry.path !== derivedCache(this.manifest.sessionId)); }
+  private setCacheAside(generation: string) {
+    const path = derivedCache(this.manifest.sessionId), source = join(this.home, path), target = join(generation, path);
+    if (!existsSync(source)) return;
+    // The Host may be replacing it at this moment. Where it stays it does no harm.
+    try { noLinks(this.home, source); noLinks(this.home, target); mkdirSync(dirname(target), { recursive: true }); renameSync(source, target); } catch { /* the next checkpoint overwrites it */ }
+  }
   async quarantineOriginal() {
     this.record('quarantining');
     for (const entry of this.manifest.entries) {
@@ -150,23 +180,31 @@ export class ResetJournal {
       renameSync(source, target);
       this.record('quarantining', { moved: entry.path });
     }
+    this.setCacheAside(join(this.quarantine, 'original'));
     this.record('quarantined');
   }
   async restoreOriginal() {
     if (terminal(this.phase())) throw new Error('该事务已经完成，不重复恢复');
+    const originals = this.originals(), log = originals.find((entry) => entry.path.startsWith('sessions/'))!;
+    for (const entry of originals) for (const root of [this.home, join(this.quarantine, 'original')]) noLinks(this.home, join(root, entry.path));
+    const aside = (entry: Entry) => existsSync(join(this.quarantine, 'original', entry.path));
+    // An earlier way back may have put the log into its place and stopped after that, and the Host may have loaded the session since. Then the session
+    // has gone on from its whole original, and what belongs to it and is in its place has gone on with it: that stays as it is.
+    const wentOn = !aside(log) && await goesOnFrom(join(this.home, log.path), log.original);
+    const live = new Set(wentOn ? originals.filter((entry) => !aside(entry)) : []);
+    const inPlace = async (entry: Entry) => live.has(entry) ? existsSync(join(this.home, entry.path)) : matches(join(this.home, entry.path), entry.original);
     // Discover actual file locations: an interruption may occur between a rename and its event.
-    for (const entry of this.manifest.entries) {
-      const source = join(this.home, entry.path), original = join(this.quarantine, 'original', entry.path);
-      noLinks(this.home, source); noLinks(this.home, original);
-      if (!(await matches(original, entry.original)) && !(await matches(source, entry.original))) throw new Error('原件不完整或摘要不符，已保留所有代际并停止恢复');
+    for (const entry of originals) {
+      if (!(await matches(join(this.quarantine, 'original', entry.path), entry.original)) && !(await inPlace(entry))) throw new Error('原件不完整或摘要不符，已保留所有代际并停止恢复');
     }
     this.record('recovering');
     const preservation = join(this.quarantine, 'preserved', randomUUID());
-    for (const path of sessionEntities(this.home, this.manifest.sessionId)) {
-      const entry = this.manifest.entries.find((entry) => entry.path === path);
-      // A verified quarantined original makes the current path a generation to preserve, even while its derived cache settles.
-      const original = entry && join(this.quarantine, 'original', path);
-      if (entry && !existsSync(original!) && await matches(join(this.home, path), entry.original)) continue;
+    this.setCacheAside(preservation);
+    for (const path of sessionEntities(this.home, this.manifest.sessionId, false)) {
+      const entry = originals.find((entry) => entry.path === path);
+      // A verified quarantined original makes the current path a generation to preserve. Without one this path is the original, verified above, and
+      // stays even if the Host has just added to it. What came to a session that has gone on is its own.
+      if (entry ? !aside(entry) : wentOn) continue;
       const target = join(preservation, path);
       noLinks(this.home, target);
       mkdirSync(dirname(target), { recursive: true });
@@ -174,17 +212,17 @@ export class ResetJournal {
       renameSync(join(this.home, path), target);
       this.record('recovering', { preserved: path, generation: preservation });
     }
-    for (const entry of this.manifest.entries) {
+    for (const entry of originals) {
       const source = join(this.home, entry.path), original = join(this.quarantine, 'original', entry.path);
-      if (await matches(source, entry.original)) continue;
+      if (await inPlace(entry)) continue;
       if (existsSync(source) || !(await matches(original, entry.original))) throw new Error('恢复路径冲突，原件未覆盖');
       mkdirSync(dirname(source), { recursive: true });
       renameSync(original, source);
       this.record('recovering', { restored: entry.path });
     }
-    for (const entry of this.manifest.entries) if (!(await matches(join(this.home, entry.path), entry.original))) throw new Error('恢复后的原件独立校验失败');
-    this.record('recovered', { preservation });
-    return { preservation, originalVerified: true };
+    for (const entry of originals) if (!(await inPlace(entry))) throw new Error('恢复后的原件独立校验失败');
+    this.record('recovered', { preservation, ...(wentOn ? { wentOn } : {}) });
+    return { preservation, originalVerified: true, ...(wentOn ? { wentOn } : {}) };
   }
 }
 

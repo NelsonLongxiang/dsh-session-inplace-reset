@@ -183,22 +183,31 @@ export async function executeRecovery(ctx: HostContext, ledger: OperationLedger,
   if (['committed', 'recovered'].includes(journal.phase())) throw new Error('该事务已终结，不重复恢复');
   const pending = recoveryStatus(home, request.sessionId);
   if (pending.operations.length > 1) throw new Error('同一会话有多个未完成事务，请先核对保全记录');
-  return lifecycle.run(request.sessionId, async (lease) => {
-    const activity = await ctx.waterfall('workspace/session-activity', { sessionId: request.sessionId }, () => Promise.resolve([]));
-    if (activity.length) throw new Error('会话仍有后台活动，未恢复');
+  const operationId = request.operationId;
+  return lifecycle.run(request.sessionId, (lease) => withResetSchedules(ctx, ledger, operationId, request.sessionId, lease, async (schedules) => {
+    const before = journal.events().length;
+    await schedules.pause();
     await lease.release();
-    let restored: { preservation: string; originalVerified: boolean };
+    schedules.safeToResume = false;
+    let restored: Awaited<ReturnType<ResetJournal['restoreOriginal']>>;
     try {
       restored = await journal.restoreOriginal();
     } catch (error) {
-      try { journal.record('recovery_required', { error: message(error) }); } catch {}
+      schedules.takeUp(false);
+      try {
+        // Refused before anything was moved: the session stands as it was found, and what was paused just now goes on.
+        schedules.safeToResume = journal.events().length === before;
+        journal.record('recovery_required', { error: message(error) });
+      } catch {}
       throw new Error('恢复未完成；原件、当前代际和事务记录均保留，请核对后继续恢复', { cause: error });
     }
+    schedules.takeUp(true);
+    schedules.safeToResume = true;
     let after;
     let runtimeWarning;
     try { after = await measure(ctx, request.sessionId); }
     catch { runtimeWarning = '原日志文件已校验恢复，运行时计数暂不可读，请重新打开会话'; }
-    const auditWarning = history(ledger, { operationId: request.operationId, sessionId: request.sessionId, step: 'RECOVER', state: 'ROLLED_BACK', after });
-    return { ok: true, phase: 'RECOVERED', verified: restored.originalVerified, sameId: true, sessionId: request.sessionId, operationId: request.operationId, ...(after ? { after } : {}), ...(auditWarning || runtimeWarning ? { auditWarning: auditWarning ?? runtimeWarning } : {}) };
-  });
+    const auditWarning = history(ledger, { operationId, sessionId: request.sessionId, step: 'RECOVER', state: 'ROLLED_BACK', after });
+    return { ok: true, phase: 'RECOVERED', verified: restored.originalVerified, sameId: true, sessionId: request.sessionId, operationId, ...(restored.wentOn ? { wentOn: true } : {}), ...(after ? { after } : {}), ...(auditWarning || runtimeWarning ? { auditWarning: auditWarning ?? runtimeWarning } : {}) };
+  }, '恢复'));
 }

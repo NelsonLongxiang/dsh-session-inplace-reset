@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { executeReset, executeRecovery } from '../lib/reset.js';
 import { recoveryStatus, ResetJournal } from '../lib/reset-journal.ts';
+import { Ledger } from '../lib/ledger.ts';
 
 function fixture({ failCreate = false, failReleaseRuntime = false, activity = [], wrongPreset = false, bigMessages = 0, reportedBytes, stalePreset = false, unhealthyAfterRelease = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsh-reset-isolated-'));
@@ -97,13 +98,20 @@ function fixture({ failCreate = false, failReleaseRuntime = false, activity = []
     sessionQuery: { async observeSession(sid) { observeCalls++; const stored = JSON.parse(readFileSync(file(sid), 'utf8')); return { ...stored, data: { async fork(childId, { at }) { dataForkCalls++; save(childId, { header: { ...stored.header, id: childId }, events: stored.events.slice(0, at + 1) }); return { close: async () => {} }; } }, [Symbol.dispose]() {} }; } },
   };
   const rows = [];
-  const ledger = { append(record) { const row = { at: rows.length + 1, ...record }; rows.push(row); return row; } };
+  const ledger = { rows, append(record) { const row = { at: rows.length + 1, ...record }; rows.push(row); return row; } };
   const run = (options = {}, request = {}) => executeReset(ctx, ledger, lifecycle, home, { sessionId: id, confirmShortId: id.slice(8, 16), ...request }, { defaultK: 12, handoffHardCapKB: 512, buildHandoff: () => ({ k: 12, recent_messages: [{ role: 'user', text: 'task history' }] }), ...options });
   return { home, file, id, run, bytes, rows, agents, ctx, ledger, lifecycle, services, archived, workspaceSessions, released: () => released, forkCalls: () => forkCalls, forkRequests, observeCalls: () => observeCalls, observeCallsAtFork: () => observeCallsAtFork, dataForkCalls: () => dataForkCalls };
 }
 
 test('reset completes only after a new one-turn handoff is durably read back', async () => {
-  const f = fixture();
+  const f = fixture(), { fork } = f.services.sessionController;
+  let cache;
+  f.services.sessionController.fork = async (request) => {
+    const made = await fork(request);
+    cache = join(f.home, 'storages', 'session_projcache', 'sessions', `${made.sessionId}.json`);
+    mkdirSync(join(cache, '..'), { recursive: true }); writeFileSync(cache, '{}');
+    return made;
+  };
   const value = await f.run();
   assert.equal(value.phase, 'DONE');
   assert.equal(value.verified, true);
@@ -118,6 +126,7 @@ test('reset completes only after a new one-turn handoff is durably read back', a
   assert.equal(value.releaseWarning, undefined, 'runtime release must succeed on the happy path');
   assert.equal(value.backupDeleted, true, 'healthy reset deletes the archived backup fork');
   assert.equal(existsSync(f.file(value.forkId)), false, 'backup fork storage is removed');
+  assert.equal(existsSync(cache), false, 'and what the Host derived from it');
   assert.equal(f.archived.has(value.forkId), false, 'fork leaves the archive set');
   assert.equal(f.workspaceSessions.has(value.forkId), false, 'fork is detached from its workspace');
   assert.equal(f.rows.find((row) => row.step === 'ARCHIVE_DELETE').state, 'DONE');
@@ -319,11 +328,26 @@ test('failed automatic recovery is HALTED, blocks another reset, and can be expl
   assert.equal(recoveryStatus(f.home, f.id).operations.length, 0);
 });
 
+test('a session that has gone on since its original came back is told as such', async () => {
+  const f = fixture({ failCreate: true, failReleaseRuntime: true });
+  await assert.rejects(f.run(), /请恢复原日志/);
+  const [{ operationId }] = recoveryStatus(f.home, f.id).operations, place = join(f.file(f.id), '..');
+  // The way back was cut off right after its first step, and the Host has added to the log since.
+  fs.rmSync(place, { recursive: true });
+  fs.renameSync(join(f.home, 'session-reset', 'quarantine', operationId, 'original', 'sessions', 'bucket', f.id), place);
+  fs.appendFileSync(f.file(f.id), '\n');
+  const value = await executeRecovery(f.ctx, f.ledger, f.lifecycle, f.home, { sessionId: f.id, operationId, confirmShortId: f.id.slice(8, 16) });
+  assert.equal(value.phase, 'RECOVERED');
+  assert.equal(value.wentOn, true);
+  assert.deepEqual(readFileSync(f.file(f.id)), Buffer.concat([f.bytes, Buffer.from('\n')]));
+});
+
 function mockSchedules(f, { failResume = false, conflictOnPause, conflictOnResume, executionActive = false } = {}) {
   const task = (id, status, sessionId = f.id) => ({ id, status, target: { kind: 'session', sessionId }, updatedAt: 'original' });
   const rows = [task('first', 'active'), task('second', 'active'), task('prior-paused', 'paused'), task('prior-ended', 'ended'), task('other', 'active', 'other')];
   rows[0].executionActive = executionActive;
   const calls = [];
+  let edits = 0;
   f.ctx.waterfall = async (_name, { sessionId }) => {
     const items = rows.filter(row => row.status === 'active' && row.target.sessionId === sessionId).map(({ id }) => ({ id }));
     return items.length ? [{ kind: 'schedule', items }] : [];
@@ -339,7 +363,7 @@ function mockSchedules(f, { failResume = false, conflictOnPause, conflictOnResum
       if (!patch.active && id === conflictOnPause || row.updatedAt !== expectedUpdatedAt) return { code: 'schedule_conflict' };
       if (patch.active) assert.ok(!f.agents.has(f.id), 'do not re-arm against the rebuilt runtime');
       row.status = patch.active ? 'active' : 'paused';
-      row.updatedAt = patch.active ? 'resumed' : 'paused-version';
+      row.updatedAt = `edit ${++edits}`;
       return structuredClone(row);
     },
   };
@@ -350,6 +374,172 @@ function mockSchedules(f, { failResume = false, conflictOnPause, conflictOnResum
   };
   return { rows, calls };
 }
+
+test('a reset that was left half-way is ended beside active schedules: paused for it, re-armed when the original is back', async (t) => {
+  const f = fixture({ failCreate: true }), rename = fs.renameSync;
+  let rejectRestore = true;
+  const patched = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (rejectRestore && String(from).includes('original') && String(from).endsWith(f.id)) throw new Error('injected restore denial');
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { patched.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(f.run(), /请恢复原日志/);
+  const [{ operationId }] = recoveryStatus(f.home, f.id).operations;
+  const recover = () => executeRecovery(f.ctx, f.ledger, f.lifecycle, f.home, { sessionId: f.id, operationId, confirmShortId: f.id.slice(8, 16) });
+  const { rows, calls } = mockSchedules(f), schedules = f.ctx.waterfall;
+  // Work that is under way still stands in the way, and no schedule is touched for it.
+  f.ctx.waterfall = async (...asked) => [...await schedules(...asked), { kind: 'turn', items: [] }];
+  await assert.rejects(recover(), /后台活动，请等当前任务结束后再恢复/);
+  assert.deepEqual(calls, []);
+  // As long as the original is not back they stay paused, and it is said which.
+  f.ctx.waterfall = schedules;
+  await assert.rejects(recover(), /恢复未完成.*first、second/);
+  assert.deepEqual(rows.map((row) => row.status), ['paused', 'paused', 'paused', 'ended', 'active']);
+  // Asked for once more it finds them paused by itself: it still says which, and starts them with the original.
+  calls.length = 0;
+  await assert.rejects(recover(), /恢复未完成.*first、second/);
+  assert.deepEqual(calls, []);
+  rejectRestore = false;
+  const receipt = await recover();
+  assert.equal(receipt.phase, 'RECOVERED');
+  assert.equal(receipt.schedulesResumed, 2);
+  assert.equal(receipt.scheduleWarning, undefined);
+  assert.deepEqual(calls, [['first', true], ['second', true]]);
+  assert.deepEqual(rows.map((row) => row.status), ['active', 'active', 'paused', 'ended', 'active']);
+  assert.deepEqual(readFileSync(f.file(f.id)), f.bytes);
+});
+
+test('the schedules a reset had paused start again when that very reset is ended, but for those that were changed since or whose pause was cut off', async (t) => {
+  const rename = fs.renameSync;
+  let rejectRestore;
+  const patched = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (rejectRestore && String(from).includes('original')) throw new Error('injected restore denial');
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { patched.mock.restore(); syncBuiltinESMExports(); });
+  const again = (f, operationId, lifecycle = f.lifecycle) => executeRecovery(f.ctx, f.ledger, lifecycle, f.home, { sessionId: f.id, operationId, confirmShortId: f.id.slice(8, 16) });
+  for (const [meanwhile, started, named] of [
+    [() => {}, ['first', 'second'], undefined],
+    [({ rows }) => { rows[1].updatedAt = 'changed by somebody'; }, ['first'], /second/],
+    [({ rows }) => { rows.splice(1, 1); }, ['first'], undefined],
+    // It belongs to another session now.
+    [({ rows }) => { rows[1].target.sessionId = 'other'; }, ['first'], undefined],
+    [({ f }) => { f.rows.splice(f.rows.findIndex((row) => row.step === 'SCHEDULE_PAUSE' && row.state === 'DONE' && row.detail.taskId === 'first'), 1); }, ['second'], /first/],
+    [({ f, rows }) => { f.rows.splice(f.rows.findIndex((row) => row.step === 'SCHEDULE_PAUSE' && row.state === 'DONE' && row.detail.taskId === 'first'), 1); delete rows[0].updatedAt; }, ['second'], /first/],
+    [({ rows }) => { Object.assign(rows[0], { status: 'active', updatedAt: 'by hand' }); }, ['first', 'second'], undefined],
+    // It had started that one again itself, and somebody has paused it since.
+    [({ f, rows, operationId }) => { f.ledger.append({ operationId, sessionId: f.id, step: 'SCHEDULE_RESUME', state: 'DONE', detail: { taskId: 'first' } }); rows[0].updatedAt = 'by hand'; }, ['second'], undefined],
+  ]) {
+    rejectRestore = true;
+    const f = fixture({ failCreate: true }), { rows, calls } = mockSchedules(f);
+    await assert.rejects(f.run(), /请恢复原日志.*first、second/);
+    assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['paused', 'paused']);
+    const [{ operationId }] = recoveryStatus(f.home, f.id).operations;
+    // Another operation's are its own.
+    f.ledger.append({ operationId: 'another', sessionId: f.id, step: 'SCHEDULE_PAUSE', state: 'DONE', detail: { taskId: 'prior-paused', pausedAtVersion: rows[2].updatedAt } });
+    rejectRestore = false; calls.length = 0;
+    // As long as the original is not on its way back they rest.
+    await assert.rejects(again(f, operationId, { ...f.lifecycle, run: (sid, operation) => f.lifecycle.run(sid, (lease) => operation({ ...lease, release: async () => { throw new Error('injected release denial'); } })) }), /injected release denial/);
+    assert.deepEqual(calls, []);
+    meanwhile({ f, rows, operationId });
+    const receipt = await again(f, operationId);
+    assert.equal(receipt.schedulesResumed, started.length);
+    assert.deepEqual(calls.filter(([, active]) => active).map(([id]) => id).sort(), started);
+    if (named) assert.match(receipt.scheduleWarning, named); else assert.equal(receipt.scheduleWarning, undefined);
+    assert.deepEqual(rows.filter((row) => started.includes(row.id)).map((row) => row.status), started.map(() => 'active'));
+  }
+});
+
+test('which of a schedule\'s pauses was the last is told by its time, not by the names of the ledgers each start of the Host keeps', async (t) => {
+  const rename = fs.renameSync;
+  let rejectRestore = true;
+  const patched = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (rejectRestore && String(from).includes('original')) throw new Error('injected restore denial');
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { patched.mock.restore(); syncBuiltinESMExports(); });
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => ++clock);
+  for (const refusedFirst of [true, false]) {
+    const f = fixture({ failCreate: true }), { rows } = mockSchedules(f);
+    let starts = 9, ledger;
+    // The later a start, the earlier its ledger stands in the folder.
+    const start = () => { ledger = new Ledger(f.home); Object.assign(ledger, { path: join(f.home, 'session-reset', `operations-${starts--}.jsonl`) }); };
+    const recover = (operationId) => executeRecovery(f.ctx, ledger, f.lifecycle, f.home, { sessionId: f.id, operationId, confirmShortId: f.id.slice(8, 16) });
+    rejectRestore = true; start();
+    await assert.rejects(executeReset(f.ctx, ledger, f.lifecycle, f.home, { sessionId: f.id, confirmShortId: f.id.slice(8, 16) }, { defaultK: 12, handoffHardCapKB: 512, buildHandoff: () => ({ k: 12, recent_messages: [{ role: 'user', text: 'task history' }] }) }), /请恢复原日志/);
+    const [{ operationId }] = recoveryStatus(f.home, f.id).operations;
+    // Somebody starts them again by hand.
+    for (const row of rows.slice(0, 2)) Object.assign(row, { status: 'active', updatedAt: 'by hand' });
+    if (refusedFirst) {
+      const kept = join(f.home, 'session-reset', 'quarantine', operationId, 'original', 'sessions', 'bucket', f.id, 'session.json');
+      writeFileSync(kept, 'damaged');
+      await assert.rejects(recover(operationId), /恢复未完成/);
+      assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['active', 'active']);
+      writeFileSync(kept, f.bytes);
+    }
+    start();
+    await assert.rejects(recover(operationId), /恢复未完成.*first、second/);
+    assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['paused', 'paused']);
+    rejectRestore = false; start();
+    const receipt = await recover(operationId);
+    assert.deepEqual([receipt.schedulesResumed, receipt.scheduleWarning], [2, undefined], String(refusedFirst));
+    assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['active', 'active']);
+  }
+});
+
+test('a schedule that changes while a recovery pauses it ends that recovery, in its own words', async () => {
+  const f = fixture({ failCreate: true, failReleaseRuntime: true });
+  await assert.rejects(f.run(), /请恢复原日志/);
+  const [{ operationId }] = recoveryStatus(f.home, f.id).operations, { rows, calls } = mockSchedules(f, { conflictOnPause: 'second' });
+  await assert.rejects(executeRecovery(f.ctx, f.ledger, f.lifecycle, f.home, { sessionId: f.id, operationId, confirmShortId: f.id.slice(8, 16) }), /定时任务 second 状态已变化，未执行恢复/);
+  assert.deepEqual(calls, [['first', false], ['second', false], ['first', true]]);
+  assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['active', 'active']);
+});
+
+test('a recovery that is refused before anything was moved leaves the schedules as it found them, and names those that rest since the reset', async (t) => {
+  const rename = fs.renameSync;
+  let rejectRestore = true;
+  const patched = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (rejectRestore && String(from).includes('original')) throw new Error('injected restore denial');
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { patched.mock.restore(); syncBuiltinESMExports(); });
+  const f = fixture({ failCreate: true }), { rows, calls } = mockSchedules(f);
+  await assert.rejects(f.run(), /请恢复原日志/);
+  rejectRestore = false;
+  const [{ operationId }] = recoveryStatus(f.home, f.id).operations;
+  const recover = (release = async () => {}) => executeRecovery(f.ctx, f.ledger, { ...f.lifecycle, run: (sid, operation) => f.lifecycle.run(sid, (lease) => operation({ ...lease, release })) }, f.home, { sessionId: f.id, operationId, confirmShortId: f.id.slice(8, 16) });
+  // Somebody has started the first one again, and the original is damaged.
+  Object.assign(rows[0], { status: 'active', updatedAt: 'by hand' });
+  const kept = join(f.home, 'session-reset', 'quarantine', operationId, 'original', 'sessions', 'bucket', f.id, 'session.json');
+  writeFileSync(kept, 'damaged');
+  for (let n = 0; n < 2; n++) {
+    calls.length = 0;
+    // The runtime is released only once all of them rest.
+    await assert.rejects(recover(async () => { assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['paused', 'paused']); }), /恢复未完成.*恢复：second。请先确认会话已安全恢复/);
+    assert.deepEqual(calls, [['first', false], ['first', true]]);
+    assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['active', 'paused']);
+    assert.match(ResetJournal.load(f.home, operationId).events().at(-1).detail.error, /原件不完整/);
+  }
+  // The same when its runtime cannot be released.
+  calls.length = 0;
+  await assert.rejects(recover(async () => { throw new Error('injected release denial'); }), /injected release denial/);
+  assert.deepEqual(calls, [['first', false], ['first', true]]);
+  // Where its own record cannot be read any more nobody knows whether something was moved: they rest.
+  calls.length = 0;
+  const damaged = join(f.home, 'session-reset', 'transactions', operationId, 'events', '99999999-damaged.json');
+  await assert.rejects(recover(async () => writeFileSync(damaged, 'damaged')), /恢复未完成.*second、first/);
+  assert.deepEqual(calls, [['first', false]]);
+  fs.rmSync(damaged);
+  writeFileSync(kept, f.bytes);
+  assert.equal((await recover()).schedulesResumed, 2);
+  assert.deepEqual(rows.slice(0, 2).map((row) => row.status), ['active', 'active']);
+});
 
 test('reset pauses only its active schedules before backup and re-arms the same tasks after release', async () => {
   const f = fixture();
