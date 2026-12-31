@@ -11,6 +11,9 @@ function clientRuntime(saved = null) {
   const React = {
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
     useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+    useState: (first) => [first, () => {}],
+    useRef: (current) => ({ current }),
+    useEffect: () => {},
   };
   const MenuItemButton = Symbol('MenuItemButton');
   let stored = saved === null ? null : JSON.stringify(saved);
@@ -115,6 +118,27 @@ test('global recovery entry can target a missing session without selecting or cr
   assert.equal(dialog.props.sessionId, missing);
   assert.equal(dialog.props.recoveryOnly, true);
   assert.deepEqual(runtime.navigations, []);
+  runtime.dispose();
+});
+
+/** What a drawn element shows, as text. */
+const shows = (node) => Array.isArray(node) ? node.map(shows).join('') : typeof node === 'object' && node !== null ? shows(node.props.children) : typeof node === 'string' ? node : '';
+
+test('what became of the schedules is shown for a recovered session as for a reset one', () => {
+  const id = 'session-99999999-9999-9999-9999-999999999999', base = { ok: true, sameId: true, verified: true, sessionId: id, wentOn: true, schedulesResumed: 2, scheduleWarning: '未能确认以下定时任务已恢复：third' };
+  for (const its of [{ phase: 'DONE', before: { totalTurns: 24, totalEvents: 90 }, after: { totalTurns: 1, totalEvents: 5 } }, { phase: 'RECOVERED', operationId: '11111111-1111-1111-1111-111111111111' }]) {
+    const runtime = clientRuntime({ sessionId: id, completed: { ...base, ...its } }), dialog = runtime.entries.get('shell.overlay').component(), text = shows(dialog.type(dialog.props));
+    assert.match(text, /已恢复 2 个定时任务。/, its.phase);
+    assert.match(text, /未能确认以下定时任务已恢复：third/, its.phase);
+    assert.equal(/会话又接着用过：日志后来的内容原样留着。.*原来的若这次才搬回来，之后新写的在保全目录里。/.test(text), its.phase === 'RECOVERED');
+    runtime.dispose();
+  }
+  // And before it is asked for: that they rest meanwhile.
+  const runtime = clientRuntime();
+  runtime.entries.get('sidebar.footer.action').component({ wide: true }).props.onClick();
+  runtime.entries.get('shell.overlay').component().props.onChoose(id);
+  const dialog = runtime.entries.get('shell.overlay').component();
+  assert.match(shows(dialog.type(dialog.props)), /定时任务会临时暂停，原日志回来后恢复。/);
   runtime.dispose();
 });
 
